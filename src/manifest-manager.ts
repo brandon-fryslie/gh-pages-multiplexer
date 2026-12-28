@@ -3,7 +3,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Manifest, ManifestEntry, SlotRename } from './types.js';
-import { sanitizeRef } from './ref-resolver.js';
+import { isPrSlot, sanitizeRef } from './ref-resolver.js';
 import { ROOT_ENTRIES } from './root-entries.js';
 
 /**
@@ -56,6 +56,19 @@ export function removeVersions(manifest: Manifest, versions: string[]): Manifest
     schema: 2,
     versions: manifest.versions.filter((v) => !removalSet.has(v.version)),
   };
+}
+
+/** How long a PR preview is kept after its last deploy. */
+export const PR_PREVIEW_MAX_AGE_DAYS = 30;
+
+/**
+ * Pure function: the PR preview slots whose last deploy is more than PR_PREVIEW_MAX_AGE_DAYS before
+ * `now` (an ISO 8601 time), whether or not the PR is still open. Branch and tag slots never expire:
+ * they are the site, and a release's docs are as wanted in a year as on the day they were published.
+ */
+export function expiredPrSlots(manifest: Manifest, now: string): string[] {
+  const cutoff = Date.parse(now) - PR_PREVIEW_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+  return manifest.versions.filter((v) => isPrSlot(v.version) && Date.parse(v.timestamp) < cutoff).map((v) => v.version);
 }
 
 /**

@@ -19,6 +19,7 @@ Every deployed page gets a small floating nav widget (Shadow-DOM-isolated) so us
 ## Features
 
 - **Non-destructive multi-version deploys** — preserves all previous version subdirectories
+- **A branch that stays small** — `gh-pages` is always one commit holding every live version, and PR previews are removed when their PR closes or after 30 days without a deploy
 - **Concurrent-run safety** — a deploy that loses a push race rebuilds on the winner's commit and retries, so simultaneous runs all land
 - **Auto-generated index page** — responsive timeline with light/dark mode, commit history per version, zero JS
 - **Floating navigation widget** — Shadow DOM isolation, can't be broken by host-page CSS
@@ -290,6 +291,7 @@ Schema `1` entries (from older deployments) are still readable — the tool auto
 - **Node 24+** on the runner (GitHub-hosted runners support it by default)
 - **`fetch-depth: 0`** on `actions/checkout` — the git metadata extractor needs full history to compute commit ranges. Without it, the action fails loudly with a clear error message.
 - **`permissions.contents: write`** on the workflow to push to `gh-pages`
+- **No rule against force pushes on `gh-pages`** — every deploy replaces the branch's one commit, which a branch protection rule or ruleset that blocks force pushes refuses
 - **`permissions.pull-requests: write`** if you want PR preview comments (optional — the deploy itself succeeds without this permission, you just won't get the sticky comment)
 
 ---
@@ -301,6 +303,22 @@ Every deployed HTML page gets a small floating button in the bottom-right corner
 The widget is injected as a single `<script>` tag before `</body>`, wraps everything in a Shadow DOM (`mode: 'open'`, `:host { all: initial }`), and fetches the site's root `versions.json` lazily on first open, from a page at any depth in its version. Every deploy re-renders that tag into every version listed in `versions.json`, so pages deployed by an older release of this action pick up the current widget — and the current widget inputs — on the next deploy of any version. **It cannot be broken by host-page CSS** — not even aggressive resets with `color: red !important` on everything.
 
 To opt out: don't use this tool. There's no configuration knob to disable injection in v1 — the widget is the point.
+
+---
+
+## What the branch holds
+
+`gh-pages` is always **one commit**: the site as it is now, with every live version directory, `versions.json`, and the files derived from it. Each deploy publishes that whole tree as a new root commit in place of the last one. The branch's history is read by nothing, since `versions.json` already records what each version was built from and when, so it is not kept. A site's builds would otherwise stay in the repository forever, one copy per deploy, and every clone and every `fetch-depth: 0` checkout would download all of them.
+
+A branch that carries history from an earlier release of this action is replaced by its first deploy with this one. Nothing on the site changes. GitHub frees the old commits when it next collects garbage for the repository; a local clone frees them after `git fetch --prune` and `git gc --prune=now`.
+
+PR previews are removed, directory and manifest entry together, by the next deploy of any ref once any of these is true:
+
+- **the pull request is closed or merged**
+- **the preview's last deploy is more than 30 days old**, whether or not the pull request is still open; pushing to the pull request deploys it again
+- **the directory has no manifest entry** (`pr-<number>/` at the branch root, not listed in `versions.json`), which an earlier release could leave behind
+
+Branch and tag versions are never removed. Any other directory on the branch that the manifest does not list is left alone.
 
 ---
 
@@ -316,7 +334,7 @@ concurrency:
 
 By default a GitHub concurrency group holds at most one run in progress and one pending. When another run is queued, GitHub cancels the pending one and queues the new run in its place; `cancel-in-progress: false` does not stop this, it only spares the run already in progress. With one group shared by every ref, a pull request run queued behind a `main` deploy cancels that deploy, and the merged change never ships. A group per ref limits the cancellation to runs for the same slot, where the newest run carries the latest content anyway.
 
-Runs for different slots then execute at the same time and race to push `gh-pages`, as do CLI deploys from several machines. The tool handles that race with **optimistic concurrency**: each attempt builds the whole deploy — `versions.json`, the version directory, and every file derived from the manifest (index, sitemap, robots, health, SEO tags) — on a fresh checkout of the current `gh-pages` tip, then pushes without force. If another run pushed first, the push is rejected and the attempt starts over from the new tip. Every lost race means another deploy published, so a burst of N simultaneous deploys all land, each within N attempts. A deploy keeps rebuilding for as long as other pushes keep moving the tip, logging a warning per lost race; in Actions the job's `timeout-minutes` ends it, and a CLI deploy runs until interrupted. A rejection after which the tip has not moved is not a lost race. It means the push went somewhere other than where the tip was read (for example a `url.*.pushInsteadOf` rewrite), and the deploy fails at once, naming the tip and git's rejection. Any other git failure fails the deploy. The log line `Deployed <name> as <version> to <url> (<outcome>, N publish attempt(s); nav widget I inserted, R refreshed, C current)` shows the version directory the ref (or the `version` input, when set) was named to, whether a commit was published (`pushed`) or the branch already matched (`unchanged`), how many attempts it took, and how many pages across all versions got the widget for the first time, had an older widget replaced, or already carried the current one.
+Runs for different slots then execute at the same time and race to push `gh-pages`, as do CLI deploys from several machines. The tool handles that race with **optimistic concurrency**: each attempt builds the whole deploy — `versions.json`, the version directory, and every file derived from the manifest (index, sitemap, robots, health, SEO tags) — on a fresh checkout of the current `gh-pages` tip, then pushes it with a lease on that tip (`--force-with-lease`): the remote takes the new commit only if the branch is still exactly the commit the attempt was built from. If another run pushed first, the push is rejected and the attempt starts over from the new tip. Every lost race means another deploy published, so a burst of N simultaneous deploys all land, each within N attempts. A deploy keeps rebuilding for as long as other pushes keep moving the tip, logging a warning per lost race; in Actions the job's `timeout-minutes` ends it, and a CLI deploy runs until interrupted. A rejection after which the tip has not moved is not a lost race. It means the push went somewhere other than where the tip was read (for example a `url.*.pushInsteadOf` rewrite), and the deploy fails at once, naming the tip and git's rejection. Any other git failure fails the deploy. The log line `Deployed <name> as <version> to <url> (<outcome>, N publish attempt(s); nav widget I inserted, R refreshed, C current)` shows the version directory the ref (or the `version` input, when set) was named to, whether a commit was published (`pushed`) or the branch already matched (`unchanged`), how many attempts it took, and how many pages across all versions got the widget for the first time, had an older widget replaced, or already carried the current one.
 
 ---
 
@@ -353,7 +371,7 @@ renderIndexHtml         (regenerate root index.html from manifest)
     ↓
 writeManifest           (update versions.json atomically)
     ↓
-commitAndPush           (one atomic commit; on a stale tip, rebuild on a fresh worktree)
+commitAndPush           (one root commit replaces the tip; on a stale tip, rebuild on a fresh worktree)
     ↓
 upsertPreviewComment    (only in PR context, Action only)
 ```
@@ -368,18 +386,17 @@ GitHub Pages supports two deployment sources: **branch source** (serve files fro
 
 **The fundamental mismatch**: `actions/deploy-pages` is a *total-replacement* model. Each deploy uploads one artifact that replaces the entire live site atomically. There's no concept of "merge this version into existing content" — every publish wipes and replaces.
 
-This tool's whole purpose is **accumulation**: `v1/`, `v2/`, `pr-42/`, `main/`, `feature-foo/` all coexist on the same Pages site and persist across deploys. That maps naturally to branch source semantics (commits are additive, git provides concurrency control and history) and fights Actions source semantics (every deploy replaces everything).
+This tool's whole purpose is **accumulation**: `v1/`, `v2/`, `pr-42/`, `main/`, `feature-foo/` all coexist on the same Pages site and persist across deploys. That maps naturally to branch source semantics (a deploy builds on the tree already there, and git provides concurrency control) and fights Actions source semantics (every deploy replaces everything).
 
 **What it would cost to switch.** To use `actions/deploy-pages`, every deploy would need to: (1) download the previous artifact, (2) extract it, (3) merge the new version subdir + updated manifest, (4) upload the *entire accumulated site* as a new artifact. Problems:
 
-- **Size grows unboundedly** — after 50 versions, each deploy re-uploads gigabytes. Branch model only commits the diff.
-- **No atomic concurrency** — branch model uses a non-force push as a compare-and-swap on the branch tip, rebuilding and retrying on a lost race. Actions source has no equivalent; parallel deploys would race and one would lose.
+- **Every deploy re-uploads everything** — after 50 versions, each deploy uploads gigabytes. Branch model pushes only the objects that changed.
+- **No atomic concurrency** — branch model uses a leased push as a compare-and-swap on the branch tip, rebuilding and retrying on a lost race. Actions source has no equivalent; parallel deploys would race and one would lose.
 - **State has to live somewhere** — the branch *is* the state store. Without it you'd either keep the branch anyway (just not serve from it) or trust the previous artifact is always retrievable (it isn't — artifacts have retention policies).
-- **No git history as audit trail** — today `git log gh-pages` tells you exactly what was deployed, when, and by whom.
 
 **What Actions source does give you.** For single-version sites, real advantages: deploy status integrated into GitHub's Deployments UI, tighter security (branch source lets anyone with push access to `gh-pages` publish; Actions source is gated by workflow permissions), cleaner separation between source and published artifacts. Those benefits are already well-served by using `actions/deploy-pages` directly — no multiplexer needed.
 
-**Bottom line**: pick the infrastructure whose native semantics match your problem. Branch source's "accumulative commits" invariant lines up with this tool's "versions coexist" invariant. Forcing accumulation onto a replacement-oriented API would add complexity without solving anything this tool's users actually need.
+**Bottom line**: pick the infrastructure whose native semantics match your problem. Branch source's "build on the tree that is there" model lines up with this tool's "versions coexist" invariant. Forcing accumulation onto a replacement-oriented API would add complexity without solving anything this tool's users actually need.
 
 ---
 

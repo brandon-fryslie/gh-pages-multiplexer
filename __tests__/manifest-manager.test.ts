@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { readManifest, updateManifest, removeVersions, renameUnsafeSlots, writeManifest } from '../src/manifest-manager.js';
+import { readManifest, updateManifest, removeVersions, renameUnsafeSlots, writeManifest, expiredPrSlots } from '../src/manifest-manager.js';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -38,6 +38,32 @@ describe('readManifest', () => {
   it('throws on invalid schema', async () => {
     await writeFile(path.join(workdir, 'versions.json'), JSON.stringify({ schema: 99, versions: [] }));
     await expect(readManifest(workdir)).rejects.toThrow();
+  });
+});
+
+describe('expiredPrSlots', () => {
+  const now = '2026-04-06T00:00:00.000Z';
+
+  it('names the PR slots last deployed more than 30 days before now', () => {
+    const m: Manifest = {
+      schema: 2,
+      versions: [
+        entry('pr-1', '2026-04-05T23:59:59Z'),
+        entry('pr-2', '2026-03-07T00:00:00Z'), // exactly 30 days: kept
+        entry('pr-3', '2026-03-06T23:59:59Z'),
+        entry('pr-4', '2025-01-01T00:00:00Z'),
+      ],
+    };
+    expect(expiredPrSlots(m, now)).toEqual(['pr-3', 'pr-4']);
+  });
+
+  it('never names a branch or tag slot, however old', () => {
+    const m: Manifest = { schema: 2, versions: [entry('main', '2020-01-01T00:00:00Z'), entry('v1.0.0', '2020-01-01T00:00:00Z'), entry('pr-x', '2020-01-01T00:00:00Z')] };
+    expect(expiredPrSlots(m, now)).toEqual([]);
+  });
+
+  it('keeps a PR slot whose deploy time cannot be read', () => {
+    expect(expiredPrSlots({ schema: 2, versions: [entry('pr-1', 'not a time')] }, now)).toEqual([]);
   });
 });
 

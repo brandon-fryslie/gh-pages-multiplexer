@@ -8,6 +8,7 @@
 
 import type { Manifest, ManifestEntry, CommitInfo } from './types.js';
 import { ROOT_ENTRIES } from './root-entries.js';
+import { isPrSlot } from './ref-resolver.js';
 
 export interface RepoMeta {
   owner: string;
@@ -134,8 +135,6 @@ function renderEmptyState(): string {
   return `<article class="empty"><h2>No versions deployed yet</h2><p>Deploy a version to see it here.</p></article>`;
 }
 
-const PR_VERSION_RE = /^pr-\d+$/;
-
 /**
  * Render the root index.html as a redirect to the latest non-PR version.
  * Falls back to the version listing page when no non-PR version exists.
@@ -143,7 +142,7 @@ const PR_VERSION_RE = /^pr-\d+$/;
  * target is data derived from the manifest (latest non-PR, or listing fallback).
  */
 export function renderRedirectHtml(manifest: Manifest): string {
-  const latest = manifest.versions.find((v) => !PR_VERSION_RE.test(v.version));
+  const latest = manifest.versions.find((v) => !isPrSlot(v.version));
   const target = latest ? `./${escapeHtml(latest.version)}/` : `./${ROOT_ENTRIES.versionIndex}/`;
   return (
     `<!DOCTYPE html>\n` +

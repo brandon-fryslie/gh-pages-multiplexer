@@ -1,6 +1,6 @@
 // [LAW:behavior-not-structure] Tests assert behavior (sanitization outputs, pattern matching, context shape), not implementation details.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { refName, sanitizeRef, matchesPatterns, resolveContext } from '../src/ref-resolver.js';
+import { refName, sanitizeRef, matchesPatterns, resolveContext, prNumberOfSlot, isPrSlot } from '../src/ref-resolver.js';
 import type { DeployConfig } from '../src/types.js';
 import { ROOT_ENTRIES } from '../src/root-entries.js';
 
@@ -156,6 +156,26 @@ describe('refName', () => {
     ['refs/tags/refs/heads/main', 'refs/heads/main'],
   ])('%s -> %s', (ref, name) => {
     expect(refName(ref)).toBe(name);
+  });
+});
+
+describe('prNumberOfSlot', () => {
+  it.each([
+    ['pr-42', 42],
+    ['pr-0', 0],
+    ['pr-', null],
+    ['pr-4x', null],
+    ['xpr-4', null],
+    ['PR-4', null],
+    ['main', null],
+    ['v1.0.0', null],
+  ])('%s -> %s', (slot, number) => {
+    expect(prNumberOfSlot(slot)).toBe(number);
+    expect(isPrSlot(slot)).toBe(number !== null);
+  });
+
+  it('the slot of every PR merge ref is a PR slot', () => {
+    expect(prNumberOfSlot(sanitizeRef('refs/pull/1330/merge'))).toBe(1330);
   });
 });
 

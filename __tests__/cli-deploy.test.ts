@@ -118,7 +118,7 @@ describe('cli deploy against a real remote', () => {
     const refsBefore = await git(clone, 'for-each-ref');
 
     const argv = ['deploy', `--source-dir=${site}`, '--repo=owner/repo', '--ref=refs/tags/v1.0.0'];
-    // Twice: the second deploy takes the existing-branch path (ls-remote hit, fetch, non-root commit).
+    // Twice: the second deploy takes the existing-branch path (ls-remote hit, fetch, leased replace).
     expect(await main(argv, { GITHUB_TOKEN: TOKEN })).toBe(0);
     await writeFile(path.join(site, 'index.html'), '<html><head></head><body>v1 again</body></html>');
     expect(await main(argv, { GITHUB_TOKEN: TOKEN })).toBe(0);
@@ -133,12 +133,14 @@ describe('cli deploy against a real remote', () => {
     expect(await git(clone, 'for-each-ref')).toBe(refsBefore);
     expect(existsSync(path.join(clone, '.git', 'FETCH_HEAD'))).toBe(false);
     const traced = await readFile(trace, 'utf8');
-    expect(traced).toContain('git push --porcelain https://x-access-token@github.com/owner/repo.git');
+    // The first push is leased on the branch not existing, the second on the first deploy's commit.
+    const pushes = [...traced.matchAll(/git push --porcelain --force-with-lease=refs\/heads\/gh-pages:([0-9a-f]*) https:\/\/x-access-token@github\.com\/owner\/repo\.git /g)];
+    expect(pushes.map((m) => m[1].length)).toEqual([0, 40]);
     expect(traced).not.toContain(TOKEN);
     expect(traced).not.toContain(Buffer.from(`x-access-token:${TOKEN}`).toString('base64'));
     const bot = 'github-actions[bot] <github-actions[bot]@users.noreply.github.com>';
     const log = await git(root, '--git-dir', remote, 'log', '--format=%an <%ae>|%cn <%ce>', 'gh-pages');
-    expect(log.split('\n')).toEqual([`${bot}|${bot}`, `${bot}|${bot}`]);
+    expect(log.split('\n')).toEqual([`${bot}|${bot}`]);
   });
 
   it('renames a slot deployed before the slot-name rule, rebasing its pages, and links it raw everywhere', async () => {

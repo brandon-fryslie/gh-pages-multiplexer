@@ -39,6 +39,7 @@ describe('staleTipRejection', () => {
   const porcelain = (status: string) => `To https://github.com/o/r.git\n${line(status)}\nDone\n`;
 
   it.each([
+    '[rejected] (stale info)',
     '[rejected] (fetch first)',
     '[rejected] (non-fast-forward)',
     '[remote rejected] (incorrect old value provided)',

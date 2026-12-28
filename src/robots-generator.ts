@@ -4,8 +4,7 @@
 //   filter PR entries → map to disallow lines → join. Empty manifest yields a
 //   valid robots.txt with no disallows (allow-all). Variability lives in data.
 import type { Manifest } from './types.js';
-
-const PR_VERSION_RE = /^pr-\d+$/;
+import { isPrSlot } from './ref-resolver.js';
 
 /**
  * Render the root robots.txt. Disallows crawlers from every PR preview directory.
@@ -22,7 +21,7 @@ const PR_VERSION_RE = /^pr-\d+$/;
  */
 export function renderRobotsTxt(manifest: Manifest, siteRoot: string): string {
   const prSlots = manifest.versions
-    .filter((v) => PR_VERSION_RE.test(v.version))
+    .filter((v) => isPrSlot(v.version))
     .map((v) => v.version);
   // Normalize siteRoot to have a single leading slash and exactly one trailing slash.
   const normalized = ('/' + siteRoot.replace(/^\/+|\/+$/g, '') + '/').replace(/\/+/g, '/');

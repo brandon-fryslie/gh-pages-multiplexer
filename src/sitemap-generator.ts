@@ -6,12 +6,11 @@
 import type { Manifest, PageCopies } from './types.js';
 import { escapeHtml } from './index-renderer.js';
 import { slotPageUrl } from './slot-pages.js';
-
-const PR_VERSION_RE = /^pr-\d+$/;
+import { isPrSlot } from './ref-resolver.js';
 
 /** The non-PR version slots of `manifest`, newest first (the manifest's order). */
 export function nonPrSlots(manifest: Manifest): string[] {
-  return manifest.versions.filter((v) => !PR_VERSION_RE.test(v.version)).map((v) => v.version);
+  return manifest.versions.filter((v) => !isPrSlot(v.version)).map((v) => v.version);
 }
 
 /**

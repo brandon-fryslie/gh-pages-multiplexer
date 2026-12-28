@@ -31200,6 +31200,17 @@ function refName(ref) {
     return ref.replace(/^refs\/(?:(?:heads|tags)\/(.+)|pull\/(\d+)\/merge)$/s, (_, name, pr) => name ?? `pr-${pr}`);
 }
 /**
+ * The pull request number of a PR preview slot (`pr-42` -> 42), or null for any other slot. refName
+ * names every PR merge ref this way, so this is the one place that says which slots are PR previews.
+ */
+function prNumberOfSlot(slot) {
+    const match = /^pr-(\d+)$/.exec(slot);
+    return match ? Number(match[1]) : null;
+}
+function isPrSlot(slot) {
+    return prNumberOfSlot(slot) !== null;
+}
+/**
  * Sanitize a git ref into a slot name: a single path segment that is safe as a directory name and as
  * a URL, and never the name of a root entry the action owns. Implements D-04/D-06 and mitigates
  * T-01-01 (path traversal via ref name). Idempotent: a slot name sanitizes to itself.
@@ -31392,7 +31403,6 @@ function renderVersionCard(entry, repoMeta) {
 function renderEmptyState() {
     return `<article class="empty"><h2>No versions deployed yet</h2><p>Deploy a version to see it here.</p></article>`;
 }
-const PR_VERSION_RE$3 = /^pr-\d+$/;
 /**
  * Render the root index.html as a redirect to the latest non-PR version.
  * Falls back to the version listing page when no non-PR version exists.
@@ -31400,7 +31410,7 @@ const PR_VERSION_RE$3 = /^pr-\d+$/;
  * target is data derived from the manifest (latest non-PR, or listing fallback).
  */
 function renderRedirectHtml(manifest) {
-    const latest = manifest.versions.find((v) => !PR_VERSION_RE$3.test(v.version));
+    const latest = manifest.versions.find((v) => !isPrSlot(v.version));
     const target = latest ? `./${escapeHtml(latest.version)}/` : `./${ROOT_ENTRIES.versionIndex}/`;
     return (`<!DOCTYPE html>\n` +
         `<html lang="en">\n` +
@@ -32106,7 +32116,6 @@ function rebaseUrls(html, fromBase, toBase) {
     return html.replace(/(src|href)="([^"]*)"/gi, (attr, name, url) => url.startsWith(fromBase) ? `${name}="${toBase}${url.slice(fromBase.length)}"` : attr);
 }
 
-const PR_VERSION_RE$2 = /^pr-\d+$/;
 /**
  * Render the root robots.txt. Disallows crawlers from every PR preview directory.
  *
@@ -32122,7 +32131,7 @@ const PR_VERSION_RE$2 = /^pr-\d+$/;
  */
 function renderRobotsTxt(manifest, siteRoot) {
     const prSlots = manifest.versions
-        .filter((v) => PR_VERSION_RE$2.test(v.version))
+        .filter((v) => isPrSlot(v.version))
         .map((v) => v.version);
     // Normalize siteRoot to have a single leading slash and exactly one trailing slash.
     const normalized = ('/' + siteRoot.replace(/^\/+|\/+$/g, '') + '/').replace(/\/+/g, '/');
@@ -32134,10 +32143,9 @@ function renderRobotsTxt(manifest, siteRoot) {
     return lines.join('\n');
 }
 
-const PR_VERSION_RE$1 = /^pr-\d+$/;
 /** The non-PR version slots of `manifest`, newest first (the manifest's order). */
 function nonPrSlots(manifest) {
-    return manifest.versions.filter((v) => !PR_VERSION_RE$1.test(v.version)).map((v) => v.version);
+    return manifest.versions.filter((v) => !isPrSlot(v.version)).map((v) => v.version);
 }
 /**
  * Find the most recently deployed non-PR version slot. Returns null when no
@@ -32716,7 +32724,12 @@ function runSubprocess(command, args, options) {
 
 // [LAW:dataflow-not-control-flow] Every publish attempt runs the same probe -> worktree -> render ->
 //   commit -> push pipeline. Whether the target branch exists is *data* -- the commit's base
-//   (parents + tree) -- never a condition that picks a different sequence of git operations.
+//   (the tip the push replaces + its tree) -- never a condition that picks a different sequence of
+//   git operations.
+// [LAW:one-source-of-truth] The target branch's tree is the whole state of the site: versions.json and
+//   the slot directories. Its history is read by nothing, so it is not kept: every deploy publishes
+//   one root commit that replaces the tip, and the branch costs a clone the site as it is now, not
+//   every build ever published.
 // [LAW:single-enforcer] Git identity, remote authentication, and the meaning of every git exit code
 //   live in exactly one place -- this module. No other code talks to `git` directly.
 // [LAW:effects-at-boundaries] Deploy never writes the source repo's config, refs, or FETCH_HEAD, and
@@ -32795,15 +32808,20 @@ async function resolveBase(source, targetBranch) {
     const probe = await gitAnswer(source.dir, ['ls-remote', '--exit-code', remote.url, ref], { 0: true, 2: false }, remote);
     if (!probe.answer) {
         info(`Target branch ${targetBranch} not found on remote; the first deploy creates it.`);
-        return { parents: [], tree: await git(source.dir, ['mktree']) };
+        return { tip: null, tree: await git(source.dir, ['mktree']), tipIsRoot: false };
     }
     // The base is the tip ls-remote saw, fetched by id: no ref and no FETCH_HEAD in the source repo
     // is written or read, so nothing else touching the clone can change what the deploy builds on.
-    // Full depth: a --depth=1 fetch can shallow the source repo, which breaks
-    // metadata-extractor's `git log` over ranges that predate gh-pages history.
+    // Full depth: a --depth=1 fetch can shallow the source repo, which breaks metadata-extractor's
+    // `git log`. A tip this action published is a root commit, so full depth is that one commit; a
+    // branch that still carries history from an earlier release is fetched whole once, then replaced.
     const tip = probe.stdout.split('\t')[0];
     await git(source.dir, ['fetch', '--no-write-fetch-head', remote.url, tip], remote);
-    return { parents: [tip], tree: await git(source.dir, ['rev-parse', `${tip}^{tree}`]) };
+    return {
+        tip,
+        tree: await git(source.dir, ['rev-parse', `${tip}^{tree}`]),
+        tipIsRoot: (await git(source.dir, ['rev-parse', `${tip}^@`])) === '',
+    };
 }
 /**
  * Run `use` on a fresh worktree at the current remote tip of the target branch, then remove the
@@ -32829,31 +32847,34 @@ async function withWorktree(source, targetBranch, use) {
     }
 }
 // `git push --porcelain` prints one "!<TAB><src>:<dst><TAB><status>" line per refused ref. A tip that
-// moved before our push is "[rejected] (fetch first|non-fast-forward)"; a tip that moved *during* it
-// loses the remote's compare-and-swap on the ref, which servers report as "[remote rejected]" with
+// moved before our push fails the lease: "[rejected] (stale info)" ("fetch first" and
+// "non-fast-forward" are how a push without a lease reports the same thing). A tip that moved *during*
+// it loses the remote's compare-and-swap on the ref, which servers report as "[remote rejected]" with
 // "incorrect old value provided", "reference already exists" (both sides creating the branch), or a
 // lock failure naming the expected old value. Every other refusal -- a hook decline, a protected
 // branch, a lock failure for any other reason -- is not a race and is not ours to retry.
-const STALE_TIP_RE = /^!\t[^\t]+\t(\[rejected\] \((fetch first|non-fast-forward)\)|\[remote rejected\] \((incorrect old value provided|reference already exists|cannot lock ref '[^']+': (is at [0-9a-f]+ but expected [0-9a-f]+|reference already exists))\))$/m;
+const STALE_TIP_RE = /^!\t[^\t]+\t(\[rejected\] \((stale info|fetch first|non-fast-forward)\)|\[remote rejected\] \((incorrect old value provided|reference already exists|cannot lock ref '[^']+': (is at [0-9a-f]+ but expected [0-9a-f]+|reference already exists))\))$/m;
 /** The porcelain line saying the push lost a race for the branch tip, or null if it lost no race. */
 function staleTipRejection(porcelain) {
     return STALE_TIP_RE.exec(porcelain)?.[0] ?? null;
 }
 /**
- * Commit everything in the worktree as "Deploy <versionSlot>" on top of `worktree.base`, and push
- * it to targetBranch as a plain (non-force) push -- the remote accepts it only if its tip is still
- * the base. Any failure other than a stale tip throws.
+ * Commit everything in the worktree as "Deploy <versionSlot>", a root commit, and push it to
+ * targetBranch in place of `worktree.base.tip`. The push carries a lease on that tip, so the remote
+ * accepts it only if its branch is still exactly the commit this deploy was built from (or still
+ * absent, on the first deploy): a compare-and-swap. Any failure other than a stale tip throws.
  */
 async function commitAndPush(worktree, context, remote, targetBranch) {
     const wd = worktree.path;
     await git(wd, ['add', '-A']);
     const tree = await git(wd, ['write-tree']);
-    if (tree === worktree.base.tree)
+    const { base } = worktree;
+    if (tree === base.tree && base.tipIsRoot)
         return { kind: 'unchanged' };
-    const parentArgs = worktree.base.parents.flatMap((p) => ['-p', p]);
-    const commitArgs = ['commit-tree', tree, ...parentArgs, '-m', `Deploy ${context.versionSlot}`];
-    const commit = await git(wd, commitArgs, { env: DEPLOY_IDENTITY });
-    const args = ['push', '--porcelain', remote.url, `${commit}:refs/heads/${targetBranch}`];
+    const commit = await git(wd, ['commit-tree', tree, '-m', `Deploy ${context.versionSlot}`], { env: DEPLOY_IDENTITY });
+    const ref = `refs/heads/${targetBranch}`;
+    // An empty expected value is a lease on the ref not existing.
+    const args = ['push', '--porcelain', `--force-with-lease=${ref}:${base.tip ?? ''}`, remote.url, `${commit}:${ref}`];
     const push = await runGit(wd, args, remote);
     if (push.exitCode === 0)
         return { kind: 'pushed' };
@@ -32877,6 +32898,14 @@ async function readCnameFile(workdir) {
             return null;
         throw err;
     }
+}
+/**
+ * The PR preview slot directories at the worktree root, whether or not the manifest lists them.
+ * [LAW:single-enforcer] Worktree I/O lives exclusively in this module.
+ */
+async function readPrSlotDirectories(workdir) {
+    const entries = await promises.readdir(workdir, { withFileTypes: true });
+    return entries.filter((e) => e.isDirectory() && isPrSlot(e.name)).map((e) => e.name);
 }
 /**
  * Remove version directories from the worktree. Uses force: true for idempotency
@@ -33076,6 +33105,17 @@ function removeVersions(manifest, versions) {
         versions: manifest.versions.filter((v) => !removalSet.has(v.version)),
     };
 }
+/** How long a PR preview is kept after its last deploy. */
+const PR_PREVIEW_MAX_AGE_DAYS = 30;
+/**
+ * Pure function: the PR preview slots whose last deploy is more than PR_PREVIEW_MAX_AGE_DAYS before
+ * `now` (an ISO 8601 time), whether or not the PR is still open. Branch and tag slots never expire:
+ * they are the site, and a release's docs are as wanted in a year as on the day they were published.
+ */
+function expiredPrSlots(manifest, now) {
+    const cutoff = Date.parse(now) - PR_PREVIEW_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+    return manifest.versions.filter((v) => isPrSlot(v.version) && Date.parse(v.timestamp) < cutoff).map((v) => v.version);
+}
 /**
  * Write the manifest to workdir/versions.json as formatted JSON.
  */
@@ -33274,12 +33314,11 @@ async function extractCommits(repoDir, currentSha, previousSha, prBaseRef = '') 
 //   the CLI adapter (src/cli.ts, Plan 05-02) both call this same function. They differ ONLY
 //   in how they gather DeployConfig.
 // [LAW:variability-at-edges] Pipeline core stays fixed; adapters handle CI-specific quirks.
-const PR_VERSION_RE = /^pr-\d+$/;
 // [LAW:no-ambient-temporal-coupling] Optimistic concurrency: the remote tip is the one owner of
 //   ordering. Every attempt renders the whole deployment (manifest + every derived file) on a fresh
-//   worktree at the current tip and publishes with a non-force push, which the remote accepts only if
-//   the tip has not moved. A moved tip means rebuild from the new tip -- never rebase, because a
-//   rebased commit carries an index/sitemap/health rendered from a manifest that no longer exists.
+//   worktree at the current tip and publishes with a push leased on that tip, which the remote accepts
+//   only if the tip has not moved. A moved tip means rebuild from the new tip, because this attempt's
+//   index/sitemap/health were rendered from a manifest that no longer exists.
 // A stale rejection is a lost race only if the next probe finds a new tip: then another deploy
 //   published, so a burst of N simultaneous deploys drains within N attempts each and no attempt
 //   count or deadline is needed; the job runner's timeout owns how long a deploy may run. A rejection
@@ -33290,7 +33329,7 @@ async function deploy(config, source) {
     for (let attempt = 1;; attempt++) {
         // Stage 1: a git worktree at the current remote tip, removed when the attempt ends.
         const { tip, rendered, published } = await withWorktree(source, config.targetBranch, async (worktree) => {
-            const tip = worktree.base.parents[0] ?? '(no branch)';
+            const tip = worktree.base.tip ?? '(no branch)';
             if (lostOn?.tip === tip) {
                 throw new Error(`Failed to publish to ${config.targetBranch}: attempt ${attempt - 1} was rejected as stale ` +
                     `(${lostOn.rejection.trim()}) but the remote tip is still ${tip}, the commit it was built on. ` +
@@ -33358,11 +33397,18 @@ async function renderDeployment(workdir, config, sourceRepoDir) {
         commits,
         release: config.release, // undefined when not a tag or no release exists → key omitted from JSON
     };
+    // A PR preview is stale when its PR has closed, when its last deploy is too old to keep, or when
+    //   its directory is on the branch with no manifest entry (left by a release that dropped the entry
+    //   and kept the directory: nothing that reads the manifest could ever find it again).
     // [LAW:one-source-of-truth] The slot this deploy publishes is never stale: a closed PR's late run
     //   republishes its slot, and the next deploy removes it. Manifest, directories, and the reported
-    //   removals all read this one set, so no slot directory exists without its manifest entry.
-    const staleVersions = config.cleanupVersions.filter((v) => v !== context.versionSlot);
-    info(`Cleanup: stale [${staleVersions.join(', ')}] of closed [${config.cleanupVersions.join(', ')}]`);
+    //   removals all read this one set, so a PR slot directory exists exactly when the manifest lists it.
+    const listed = new Set(currentManifest.versions.map((v) => v.version));
+    const expired = expiredPrSlots(currentManifest, context.timestamp);
+    const unlisted = (await readPrSlotDirectories(workdir)).filter((slot) => !listed.has(slot));
+    const staleVersions = [...new Set([...config.cleanupVersions, ...expired, ...unlisted])].filter((v) => v !== context.versionSlot);
+    info(`Cleanup: stale [${staleVersions.join(', ')}] of closed [${config.cleanupVersions.join(', ')}], ` +
+        `expired [${expired.join(', ')}], unlisted [${unlisted.join(', ')}]`);
     // [LAW:dataflow-not-control-flow] Two pure transforms chained on manifest data:
     //   read → add new entry → remove stale entries → write. Both always run;
     //   empty staleVersions = identity transform in removeVersions.
@@ -33410,7 +33456,7 @@ async function renderDeployment(workdir, config, sourceRepoDir) {
     const baseUrl = cnameDomain !== null ? `https://${cnameDomain}` : `https://${owner}.github.io`;
     const siteBase = `${baseUrl}${siteRoot}`.replace(/\/$/, '');
     const pageCopies = groupPageCopies(await readSlotPages(workdir, nonPrSlots(cleanedManifest)));
-    const currentPrSlot = PR_VERSION_RE.test(context.versionSlot) ? context.versionSlot : null;
+    const currentPrSlot = isPrSlot(context.versionSlot) ? context.versionSlot : null;
     const seoCounts = await applySeoTags(workdir, pageCopies, siteBase, currentPrSlot);
     info(`SEO: injected ${seoCounts.canonicalCount} canonical, ${seoCounts.noindexCount} noindex tag(s)`);
     // Stage 4.8: Crawler & monitoring artifacts — robots.txt, sitemap.xml, _health.json.

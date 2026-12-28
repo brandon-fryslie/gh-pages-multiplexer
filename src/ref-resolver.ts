@@ -37,6 +37,19 @@ export function refName(ref: string): string {
 }
 
 /**
+ * The pull request number of a PR preview slot (`pr-42` -> 42), or null for any other slot. refName
+ * names every PR merge ref this way, so this is the one place that says which slots are PR previews.
+ */
+export function prNumberOfSlot(slot: string): number | null {
+  const match = /^pr-(\d+)$/.exec(slot);
+  return match ? Number(match[1]) : null;
+}
+
+export function isPrSlot(slot: string): boolean {
+  return prNumberOfSlot(slot) !== null;
+}
+
+/**
  * Sanitize a git ref into a slot name: a single path segment that is safe as a directory name and as
  * a URL, and never the name of a root entry the action owns. Implements D-04/D-06 and mitigates
  * T-01-01 (path traversal via ref name). Idempotent: a slot name sanitizes to itself.
