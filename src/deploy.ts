@@ -10,7 +10,7 @@
 // [LAW:variability-at-edges] Pipeline core stays fixed; adapters handle CI-specific quirks.
 import * as core from '@actions/core';
 import type { DeployConfig, DeployResult, DeploymentContext, ManifestEntry, SourceRepo, PlacementCounts, RenamedSlot, SitemapCoverage, WrapperCoverage } from './types.js';
-import { resolveContext } from './ref-resolver.js';
+import { isPrSlot, resolveContext } from './ref-resolver.js';
 import {
   withWorktree,
   commitAndPush,
@@ -18,6 +18,7 @@ import {
   writeIndexHtml,
   injectWidgetIntoSlots,
   removeVersionDirectories,
+  readPrSlotDirectories,
   renameVersionDirectories,
   writeRobotsTxt,
   writeSitemapXml,
@@ -27,19 +28,17 @@ import {
   placeStorageWrapperInSlots,
   readSlotPages,
 } from './branch-manager.js';
-import { readManifest, renameUnsafeSlots, updateManifest, removeVersions, writeManifest } from './manifest-manager.js';
+import { readManifest, renameUnsafeSlots, updateManifest, removeVersions, writeManifest, expiredPrSlots } from './manifest-manager.js';
 import { placeContent } from './content-placer.js';
 import { extractCommits } from './metadata-extractor.js';
 import { latestNonPrSlot, nonPrSlots } from './sitemap-generator.js';
 import { groupPageCopies, sitemapCoverage } from './seo-injector.js';
 
-const PR_VERSION_RE = /^pr-\d+$/;
-
 // [LAW:no-ambient-temporal-coupling] Optimistic concurrency: the remote tip is the one owner of
 //   ordering. Every attempt renders the whole deployment (manifest + every derived file) on a fresh
-//   worktree at the current tip and publishes with a non-force push, which the remote accepts only if
-//   the tip has not moved. A moved tip means rebuild from the new tip -- never rebase, because a
-//   rebased commit carries an index/sitemap/health rendered from a manifest that no longer exists.
+//   worktree at the current tip and publishes with a push leased on that tip, which the remote accepts
+//   only if the tip has not moved. A moved tip means rebuild from the new tip, because this attempt's
+//   index/sitemap/health were rendered from a manifest that no longer exists.
 // A stale rejection is a lost race only if the next probe finds a new tip: then another deploy
 //   published, so a burst of N simultaneous deploys drains within N attempts each and no attempt
 //   count or deadline is needed; the job runner's timeout owns how long a deploy may run. A rejection
@@ -50,7 +49,7 @@ export async function deploy(config: DeployConfig, source: SourceRepo): Promise<
   for (let attempt = 1; ; attempt++) {
     // Stage 1: a git worktree at the current remote tip, removed when the attempt ends.
     const { tip, rendered, published } = await withWorktree(source, config.targetBranch, async (worktree) => {
-      const tip = worktree.base.parents[0] ?? '(no branch)';
+      const tip = worktree.base.tip ?? '(no branch)';
       if (lostOn?.tip === tip) {
         throw new Error(
           `Failed to publish to ${config.targetBranch}: attempt ${attempt - 1} was rejected as stale ` +
@@ -139,11 +138,20 @@ async function renderDeployment(
     commits,
     release: config.release,  // undefined when not a tag or no release exists → key omitted from JSON
   };
+  // A PR preview is stale when its PR has closed, when its last deploy is too old to keep, or when
+  //   its directory is on the branch with no manifest entry (left by a release that dropped the entry
+  //   and kept the directory: nothing that reads the manifest could ever find it again).
   // [LAW:one-source-of-truth] The slot this deploy publishes is never stale: a closed PR's late run
   //   republishes its slot, and the next deploy removes it. Manifest, directories, and the reported
-  //   removals all read this one set, so no slot directory exists without its manifest entry.
-  const staleVersions = config.cleanupVersions.filter((v) => v !== context.versionSlot);
-  core.info(`Cleanup: stale [${staleVersions.join(', ')}] of closed [${config.cleanupVersions.join(', ')}]`);
+  //   removals all read this one set, so a PR slot directory exists exactly when the manifest lists it.
+  const listed = new Set(currentManifest.versions.map((v) => v.version));
+  const expired = expiredPrSlots(currentManifest, context.timestamp);
+  const unlisted = (await readPrSlotDirectories(workdir)).filter((slot) => !listed.has(slot));
+  const staleVersions = [...new Set([...config.cleanupVersions, ...expired, ...unlisted])].filter((v) => v !== context.versionSlot);
+  core.info(
+    `Cleanup: stale [${staleVersions.join(', ')}] of closed [${config.cleanupVersions.join(', ')}], ` +
+      `expired [${expired.join(', ')}], unlisted [${unlisted.join(', ')}]`,
+  );
   // [LAW:dataflow-not-control-flow] Two pure transforms chained on manifest data:
   //   read → add new entry → remove stale entries → write. Both always run;
   //   empty staleVersions = identity transform in removeVersions.
@@ -206,7 +214,7 @@ async function renderDeployment(
   const baseUrl = cnameDomain !== null ? `https://${cnameDomain}` : `https://${owner}.github.io`;
   const siteBase = `${baseUrl}${siteRoot}`.replace(/\/$/, '');
   const pageCopies = groupPageCopies(await readSlotPages(workdir, nonPrSlots(cleanedManifest)));
-  const currentPrSlot = PR_VERSION_RE.test(context.versionSlot) ? context.versionSlot : null;
+  const currentPrSlot = isPrSlot(context.versionSlot) ? context.versionSlot : null;
   const seoCounts = await applySeoTags(workdir, pageCopies, siteBase, currentPrSlot);
   core.info(`SEO: injected ${seoCounts.canonicalCount} canonical, ${seoCounts.noindexCount} noindex tag(s)`);
 

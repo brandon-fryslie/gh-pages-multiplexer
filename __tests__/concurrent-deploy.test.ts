@@ -91,6 +91,15 @@ function holdFirstPushes(n: number): void {
   });
 }
 
+/** The directories at the root of the target branch, sorted. */
+async function remoteDirs(): Promise<string[]> {
+  return (await git(root, '--git-dir', remote, 'ls-tree', '-d', '--name-only', TARGET)).split('\n').sort();
+}
+
+async function remoteCommitCount(): Promise<string> {
+  return git(root, '--git-dir', remote, 'rev-list', '--count', TARGET);
+}
+
 async function remoteFile(rel: string): Promise<string> {
   return git(root, '--git-dir', remote, 'show', `${TARGET}:${rel}`);
 }
@@ -181,18 +190,19 @@ describe('concurrent deploys', () => {
     // fixed attempt count would have allowed.
     const races = 8;
     let pushes = 0;
+    let moved = '';
     runSubprocessMock.mockImplementation(async (cmd, args, opts) => {
       if (args[0] === 'push' && pushes++ < races) {
         const tip = await git(root, '--git-dir', remote, 'rev-parse', TARGET);
-        const moved = await git(root, '--git-dir', remote, 'commit-tree', `${tip}^{tree}`, '-p', tip, '-m', 'other deploy');
+        moved = await git(root, '--git-dir', remote, 'commit-tree', `${tip}^{tree}`, '-p', tip, '-m', 'other deploy');
         await git(root, '--git-dir', remote, 'update-ref', `refs/heads/${TARGET}`, moved);
       }
       return realRunSubprocess(cmd, args, opts);
     });
 
     expect(await deploy(config, source)).toMatchObject({ outcome: 'pushed', attempts: races + 1 });
-    const tip = await git(root, '--git-dir', remote, 'rev-parse', `${TARGET}^`);
-    expect(vi.mocked(core.info)).toHaveBeenCalledWith(`Publish attempt ${races + 1} on ${tip}: pushed`);
+    // The attempt that landed was built from the last tip another deploy published.
+    expect(vi.mocked(core.info)).toHaveBeenCalledWith(`Publish attempt ${races + 1} on ${moved}: pushed`);
     const manifest = await expectDerivedFilesMatchManifest();
     expect(manifest.versions.map((v) => v.version).sort()).toEqual(['v0.9.0', 'v1.0.0']);
   }, 30_000);
@@ -226,7 +236,7 @@ describe('concurrent deploys', () => {
     const source = await sourceClone('a');
     // The remote reports a lost race, but nothing published: e.g. a pushInsteadOf rewrite sends the
     // push somewhere other than where ls-remote looks.
-    const rejection = `!\tdeadbeef:refs/heads/${TARGET}\t[rejected] (non-fast-forward)`;
+    const rejection = `!\tdeadbeef:refs/heads/${TARGET}\t[rejected] (stale info)`;
     let pushes = 0;
     runSubprocessMock.mockImplementation(async (cmd, args, opts) => {
       if (args[0] !== 'push') return realRunSubprocess(cmd, args, opts);
@@ -253,7 +263,7 @@ describe('concurrent deploys', () => {
 
     expect(result).toMatchObject({ outcome: 'pushed', attempts: 1 });
     // The deploy commit is a root commit: gh-pages history never includes source history.
-    expect(await git(root, '--git-dir', remote, 'rev-list', '--count', TARGET)).toBe('1');
+    expect(await remoteCommitCount()).toBe('1');
     expect(await git(source.dir, 'for-each-ref', 'refs/heads')).toBe(localBefore);
     await expectDerivedFilesMatchManifest();
   });
@@ -289,10 +299,7 @@ describe('concurrent deploys', () => {
     expect(await remoteFile('pr-5/index.html')).toContain('pr-5-late');
     const manifest = await expectDerivedFilesMatchManifest();
     expect(manifest.versions.map((v) => v.version)).toEqual(['pr-5', 'v0.9.0']);
-    const slotDirs = (await git(root, '--git-dir', remote, 'ls-tree', '-d', '--name-only', TARGET))
-      .split('\n')
-      .filter((dir) => dir !== '_versions');
-    expect(slotDirs.sort()).toEqual(['pr-5', 'v0.9.0']);
+    expect(await remoteDirs()).toEqual(['_versions', 'pr-5', 'v0.9.0']);
     expect(result.widget).toEqual({ inserted: 1, refreshed: 0, current: 1 });
   });
 
@@ -314,5 +321,102 @@ describe('concurrent deploys', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('the branch is always one commit, holding every live slot', async () => {
+    const slots = ['v0.9.0', 'pr-5', 'v1.0.0'];
+    for (const slot of slots) {
+      await deploy(await configFor(slot), await sourceClone(slot));
+      expect(await remoteCommitCount()).toBe('1');
+    }
+
+    const manifest = await expectDerivedFilesMatchManifest();
+    expect(manifest.versions.map((v) => v.version)).toEqual(['v1.0.0', 'pr-5', 'v0.9.0']);
+    for (const slot of slots) expect(await remoteFile(`${slot}/index.html`)).toContain(`<body>${slot}`);
+  });
+
+  it('replaces history an earlier release left on the branch, even when the tree is already current', async () => {
+    const config = await configFor('v1.0.0');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      await deploy(config, await sourceClone('a'));
+      await deploy(config, await sourceClone('b')); // from here on the rendered tree is identical
+      // An earlier release's branch: the same tree, at the end of a chain of commits.
+      const root0 = await git(root, '--git-dir', remote, 'rev-parse', TARGET);
+      const tree = await git(root, '--git-dir', remote, 'rev-parse', `${TARGET}^{tree}`);
+      const chained = await git(root, '--git-dir', remote, 'commit-tree', tree, '-p', root0, '-m', 'Deploy v1.0.0');
+      await git(root, '--git-dir', remote, 'update-ref', `refs/heads/${TARGET}`, chained);
+
+      const result = await deploy(config, await sourceClone('c'));
+
+      expect(result).toMatchObject({ outcome: 'pushed', attempts: 1 });
+      expect(await remoteCommitCount()).toBe('1');
+      expect(await git(root, '--git-dir', remote, 'rev-parse', `${TARGET}^{tree}`)).toBe(tree);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('removes a PR preview last deployed over 30 days ago, and never a branch or tag slot', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      for (const slot of ['v0.9.0', 'pr-5']) await deploy(await configFor(slot), await sourceClone(slot));
+
+      // Exactly 30 days on, pr-5 is not yet older than 30 days.
+      vi.setSystemTime(new Date('2026-01-31T00:00:00Z'));
+      const kept = await deploy(await configFor('pr-6'), await sourceClone('pr-6'));
+      expect(kept.removedVersions).toEqual([]);
+      expect(await remoteDirs()).toEqual(['_versions', 'pr-5', 'pr-6', 'v0.9.0']);
+
+      vi.setSystemTime(new Date('2026-01-31T00:00:01Z'));
+      const result = await deploy(await configFor('v1.0.0'), await sourceClone('v1.0.0'));
+
+      expect(result.removedVersions).toEqual(['pr-5']);
+      const manifest = await expectDerivedFilesMatchManifest();
+      // v0.9.0 is as old as pr-5 was, and stays.
+      expect(manifest.versions.map((v) => v.version)).toEqual(['v1.0.0', 'pr-6', 'v0.9.0']);
+      expect(await remoteDirs()).toEqual(['_versions', 'pr-6', 'v0.9.0', 'v1.0.0']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('redeploying a PR preview that had expired keeps it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      for (const slot of ['v0.9.0', 'pr-5']) await deploy(await configFor(slot), await sourceClone(slot));
+
+      vi.setSystemTime(new Date('2026-03-01T00:00:00Z'));
+      const result = await deploy(await configFor('pr-5'), await sourceClone('again'));
+
+      expect(result.removedVersions).toEqual([]);
+      expect((await expectDerivedFilesMatchManifest()).versions.map((v) => v.version)).toEqual(['pr-5', 'v0.9.0']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('removes a PR slot directory the manifest does not list, and leaves any other unlisted directory', async () => {
+    await deploy(await configFor('v0.9.0'), await sourceClone('seed'));
+    // What an earlier release could leave behind: a PR's directory with its manifest entry gone.
+    const editor = path.join(root, 'editor');
+    await run('git', ['clone', '--quiet', '--branch', TARGET, remote, editor]);
+    for (const dir of ['pr-9', 'assets']) {
+      await mkdir(path.join(editor, dir));
+      await writeFile(path.join(editor, dir, 'index.html'), '<html><head></head><body>left behind</body></html>');
+    }
+    await git(editor, 'add', '.');
+    await git(editor, 'commit', '--quiet', '-m', 'left behind');
+    await git(editor, 'push', '--quiet', 'origin', TARGET);
+
+    const result = await deploy(await configFor('v1.0.0'), await sourceClone('a'));
+
+    expect(result.removedVersions).toEqual(['pr-9']);
+    expect(await remoteDirs()).toEqual(['_versions', 'assets', 'v0.9.0', 'v1.0.0']);
+    expect(await remoteCommitCount()).toBe('1');
+    await expectDerivedFilesMatchManifest();
   });
 });

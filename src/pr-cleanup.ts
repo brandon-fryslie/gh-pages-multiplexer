@@ -1,15 +1,14 @@
 // [LAW:single-enforcer] This module is the sole place that knows how to determine
 //   which PR versions are stale. The adapter calls it; the pipeline never does.
-// [LAW:one-way-deps] This module depends on types.ts and root-entries.ts only. It does not depend on
-//   the deploy pipeline or any pipeline stage module.
+// [LAW:one-way-deps] This module depends on types.ts, root-entries.ts and the slot-name rule only. It
+//   does not depend on the deploy pipeline or any pipeline stage module.
 // [LAW:dataflow-not-control-flow] findClosedPrVersions always queries all PR entries
 //   and always returns a list. Empty input → empty output. API errors skip individual
 //   entries (opportunistic cleanup retries on next deploy).
 import * as core from '@actions/core';
 import type { Manifest } from './types.js';
 import { ROOT_ENTRIES } from './root-entries.js';
-
-const PR_VERSION_RE = /^pr-(\d+)$/;
+import { prNumberOfSlot } from './ref-resolver.js';
 
 export interface CleanupOctokit {
   rest: {
@@ -41,14 +40,10 @@ interface PrVersionEntry {
  * slot matches the `pr-<number>` pattern with the parsed PR number.
  */
 export function extractPrEntries(manifest: Manifest): PrVersionEntry[] {
-  const entries: PrVersionEntry[] = [];
-  for (const v of manifest.versions) {
-    const match = PR_VERSION_RE.exec(v.version);
-    if (match) {
-      entries.push({ version: v.version, prNumber: parseInt(match[1], 10) });
-    }
-  }
-  return entries;
+  return manifest.versions.flatMap((v) => {
+    const prNumber = prNumberOfSlot(v.version);
+    return prNumber === null ? [] : [{ version: v.version, prNumber }];
+  });
 }
 
 /**

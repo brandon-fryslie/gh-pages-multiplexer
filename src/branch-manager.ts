@@ -1,6 +1,11 @@
 // [LAW:dataflow-not-control-flow] Every publish attempt runs the same probe -> worktree -> render ->
 //   commit -> push pipeline. Whether the target branch exists is *data* -- the commit's base
-//   (parents + tree) -- never a condition that picks a different sequence of git operations.
+//   (the tip the push replaces + its tree) -- never a condition that picks a different sequence of
+//   git operations.
+// [LAW:one-source-of-truth] The target branch's tree is the whole state of the site: versions.json and
+//   the slot directories. Its history is read by nothing, so it is not kept: every deploy publishes
+//   one root commit that replaces the tip, and the branch costs a clone the site as it is now, not
+//   every build ever published.
 // [LAW:single-enforcer] Git identity, remote authentication, and the meaning of every git exit code
 //   live in exactly one place -- this module. No other code talks to `git` directly.
 // [LAW:effects-at-boundaries] Deploy never writes the source repo's config, refs, or FETCH_HEAD, and
@@ -14,7 +19,7 @@ import * as core from '@actions/core';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import type { DeploymentContext, GitConfig, Manifest, PlacementCounts, Remote, PageCopies, RenamedSlot, SlotPages, SlotRename, SourceRepo, WrapperCoverage } from './types.js';
 import { renderIndexHtml, renderRedirectHtml, type RepoMeta } from './index-renderer.js';
 import { ROOT_ENTRIES } from './root-entries.js';
@@ -29,6 +34,7 @@ import { injectCanonicalTags, injectNoindexIntoDir } from './seo-injector.js';
 import { placeStorageWrapperInSlot } from './storage-wrapper-injector.js';
 import { autoNamespace } from './storage-wrapper.js';
 import { runSubprocess, type SubprocessOutput } from './subprocess.js';
+import { isPrSlot } from './ref-resolver.js';
 
 // GIT_AUTHOR_*/GIT_COMMITTER_* outrank any user.name/user.email config, so a deploy commit's identity
 // is this one even in a clone whose owner exports their own.
@@ -103,13 +109,14 @@ async function git(cwd: string, args: string[], run: GitRun = {}): Promise<strin
 }
 
 /**
- * What a deploy commit is built on: the remote tip of the target branch, or nothing at all on the
- * first deploy -- no parents and the empty tree. The deploy commit is created detached from both
- * (commit-tree), so no local branch is ever created in the source repo.
+ * What a deploy is built from: the remote tip of the target branch and its tree, or no tip and the
+ * empty tree on the first deploy. The deploy commit takes the tip's place rather than descending
+ * from it, and is created with commit-tree, so no local branch is ever created in the source repo.
  */
 export interface CommitBase {
-  parents: string[];
+  tip: string | null; // what the push requires the remote branch to still be; null = still absent
   tree: string;
+  tipIsRoot: boolean; // the tip is already a lone root commit, so rendering the same tree publishes nothing
 }
 
 /** A detached worktree whose index and files are exactly `base.tree`. */
@@ -126,15 +133,20 @@ async function resolveBase(source: SourceRepo, targetBranch: string): Promise<Co
   const probe = await gitAnswer(source.dir, ['ls-remote', '--exit-code', remote.url, ref], { 0: true, 2: false }, remote);
   if (!probe.answer) {
     core.info(`Target branch ${targetBranch} not found on remote; the first deploy creates it.`);
-    return { parents: [], tree: await git(source.dir, ['mktree']) };
+    return { tip: null, tree: await git(source.dir, ['mktree']), tipIsRoot: false };
   }
   // The base is the tip ls-remote saw, fetched by id: no ref and no FETCH_HEAD in the source repo
   // is written or read, so nothing else touching the clone can change what the deploy builds on.
-  // Full depth: a --depth=1 fetch can shallow the source repo, which breaks
-  // metadata-extractor's `git log` over ranges that predate gh-pages history.
+  // Full depth: a --depth=1 fetch can shallow the source repo, which breaks metadata-extractor's
+  // `git log`. A tip this action published is a root commit, so full depth is that one commit; a
+  // branch that still carries history from an earlier release is fetched whole once, then replaced.
   const tip = probe.stdout.split('\t')[0];
   await git(source.dir, ['fetch', '--no-write-fetch-head', remote.url, tip], remote);
-  return { parents: [tip], tree: await git(source.dir, ['rev-parse', `${tip}^{tree}`]) };
+  return {
+    tip,
+    tree: await git(source.dir, ['rev-parse', `${tip}^{tree}`]),
+    tipIsRoot: (await git(source.dir, ['rev-parse', `${tip}^@`])) === '',
+  };
 }
 
 /**
@@ -167,10 +179,10 @@ export async function withWorktree<T>(
 /**
  * What happened to a deploy commit:
  * - `pushed`: the commit is now the remote tip.
- * - `unchanged`: the rendered tree matched the remote tip; nothing to commit.
- * - `stale`: someone else pushed first; the commit was built on an old tip and was
- *   rejected with `rejection`. The caller rebuilds from the new tip -- it is never rebased, because
- *   every derived file (index, sitemap, health, SEO tags) must be re-rendered from the new manifest.
+ * - `unchanged`: the rendered tree matched the remote tip, already a lone root commit; nothing to publish.
+ * - `stale`: someone else pushed first; the commit was built from an old tip and was
+ *   rejected with `rejection`. The caller rebuilds from the new tip, because every derived file
+ *   (index, sitemap, health, SEO tags) must be re-rendered from the new manifest.
  */
 export type PushOutcome =
   | { kind: 'pushed' }
@@ -178,13 +190,14 @@ export type PushOutcome =
   | { kind: 'stale'; rejection: string };
 
 // `git push --porcelain` prints one "!<TAB><src>:<dst><TAB><status>" line per refused ref. A tip that
-// moved before our push is "[rejected] (fetch first|non-fast-forward)"; a tip that moved *during* it
-// loses the remote's compare-and-swap on the ref, which servers report as "[remote rejected]" with
+// moved before our push fails the lease: "[rejected] (stale info)" ("fetch first" and
+// "non-fast-forward" are how a push without a lease reports the same thing). A tip that moved *during*
+// it loses the remote's compare-and-swap on the ref, which servers report as "[remote rejected]" with
 // "incorrect old value provided", "reference already exists" (both sides creating the branch), or a
 // lock failure naming the expected old value. Every other refusal -- a hook decline, a protected
 // branch, a lock failure for any other reason -- is not a race and is not ours to retry.
 const STALE_TIP_RE =
-  /^!\t[^\t]+\t(\[rejected\] \((fetch first|non-fast-forward)\)|\[remote rejected\] \((incorrect old value provided|reference already exists|cannot lock ref '[^']+': (is at [0-9a-f]+ but expected [0-9a-f]+|reference already exists))\))$/m;
+  /^!\t[^\t]+\t(\[rejected\] \((stale info|fetch first|non-fast-forward)\)|\[remote rejected\] \((incorrect old value provided|reference already exists|cannot lock ref '[^']+': (is at [0-9a-f]+ but expected [0-9a-f]+|reference already exists))\))$/m;
 
 /** The porcelain line saying the push lost a race for the branch tip, or null if it lost no race. */
 export function staleTipRejection(porcelain: string): string | null {
@@ -192,9 +205,10 @@ export function staleTipRejection(porcelain: string): string | null {
 }
 
 /**
- * Commit everything in the worktree as "Deploy <versionSlot>" on top of `worktree.base`, and push
- * it to targetBranch as a plain (non-force) push -- the remote accepts it only if its tip is still
- * the base. Any failure other than a stale tip throws.
+ * Commit everything in the worktree as "Deploy <versionSlot>", a root commit, and push it to
+ * targetBranch in place of `worktree.base.tip`. The push carries a lease on that tip, so the remote
+ * accepts it only if its branch is still exactly the commit this deploy was built from (or still
+ * absent, on the first deploy): a compare-and-swap. Any failure other than a stale tip throws.
  */
 export async function commitAndPush(
   worktree: Worktree,
@@ -205,13 +219,14 @@ export async function commitAndPush(
   const wd = worktree.path;
   await git(wd, ['add', '-A']);
   const tree = await git(wd, ['write-tree']);
-  if (tree === worktree.base.tree) return { kind: 'unchanged' };
+  const { base } = worktree;
+  if (tree === base.tree && base.tipIsRoot) return { kind: 'unchanged' };
 
-  const parentArgs = worktree.base.parents.flatMap((p) => ['-p', p]);
-  const commitArgs = ['commit-tree', tree, ...parentArgs, '-m', `Deploy ${context.versionSlot}`];
-  const commit = await git(wd, commitArgs, { env: DEPLOY_IDENTITY });
+  const commit = await git(wd, ['commit-tree', tree, '-m', `Deploy ${context.versionSlot}`], { env: DEPLOY_IDENTITY });
 
-  const args = ['push', '--porcelain', remote.url, `${commit}:refs/heads/${targetBranch}`];
+  const ref = `refs/heads/${targetBranch}`;
+  // An empty expected value is a lease on the ref not existing.
+  const args = ['push', '--porcelain', `--force-with-lease=${ref}:${base.tip ?? ''}`, remote.url, `${commit}:${ref}`];
   const push = await runGit(wd, args, remote);
   if (push.exitCode === 0) return { kind: 'pushed' };
   const rejection = staleTipRejection(push.stdout);
@@ -232,6 +247,15 @@ export async function readCnameFile(workdir: string): Promise<string | null> {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;
   }
+}
+
+/**
+ * The PR preview slot directories at the worktree root, whether or not the manifest lists them.
+ * [LAW:single-enforcer] Worktree I/O lives exclusively in this module.
+ */
+export async function readPrSlotDirectories(workdir: string): Promise<string[]> {
+  const entries = await readdir(workdir, { withFileTypes: true });
+  return entries.filter((e) => e.isDirectory() && isPrSlot(e.name)).map((e) => e.name);
 }
 
 /**
